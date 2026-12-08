@@ -1,101 +1,12 @@
 import json
 from typing import List, Optional
 
+from src.core.base import MAX_TOOL_RESULT_WORDS, BaseAgent
 from src.tools.base import BaseToolClient
 
-# Maximum words to keep from a single tool result to prevent context overflow
-# Modern LLMs (Llama 3, Gemini) have 100k+ token windows, so we can be generous
-MAX_TOOL_RESULT_WORDS = 8000
+MAX_HISTORY_MESSAGES = 40
 
-
-class AIEngineerAgent:
-    def __init__(self, llm_client, tools_clients: Optional[List[BaseToolClient]] = None):
-        self.llm = llm_client
-        self.tools_clients = tools_clients or []
-
-    async def setup(self):
-        """Connect and verify credentials for all tools."""
-        for client in self.tools_clients:
-            if hasattr(client, "connect"):
-                await client.connect()
-
-    async def teardown(self):
-        """Clean up resources."""
-        for client in self.tools_clients:
-            if hasattr(client, "disconnect"):
-                await client.disconnect()
-
-    def _build_tools_list(self) -> list:
-        """Convert tool definitions to OpenAI function-calling format."""
-        openai_tools = []
-        for client in self.tools_clients:
-            tools = client.get_available_tools()
-            for tool in tools:
-                openai_tools.append(
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": tool.name,
-                            "description": tool.description,
-                            "parameters": tool.parameters,
-                        },
-                    }
-                )
-        return openai_tools
-
-    async def _dispatch_tool_call(self, tool_name: str, tool_args: dict) -> str:
-        for client in self.tools_clients:
-            try:
-                tools = client.get_available_tools()
-                if any(t.name == tool_name for t in tools):
-                    return await client.call_tool(tool_name, tool_args)
-            except Exception as e:
-                return f"Error executing tool {tool_name} on {type(client).__name__}: {str(e)}"
-        return f"Error: Tool {tool_name} not found in any registered clients."
-
-    def _truncate_result(self, text: str, max_words: int = MAX_TOOL_RESULT_WORDS) -> str:
-        """Truncate long tool results by word count to prevent context window overflow."""
-        words = text.split()
-        if len(words) <= max_words:
-            return text
-
-        half = max_words // 2
-        return (
-            " ".join(words[:half])
-            + f"\n\n... [TRUNCATED {len(words) - max_words} words] ...\n\n"
-            + " ".join(words[-half:])
-        )
-
-    def _response_to_dict(self, response) -> dict:
-        """Convert the LLM response object to a serializable dict for the message history.
-
-        This is necessary because some providers return SDK objects that don't serialize
-        properly when appended to the messages list for subsequent API calls.
-        """
-        msg = {
-            "role": "assistant",
-            "content": getattr(response, "content", None) or "",
-        }
-        if getattr(response, "tool_calls", None):
-            msg["tool_calls"] = []
-            for tc in response.tool_calls:
-                msg["tool_calls"].append(
-                    {
-                        "id": tc.id,
-                        "type": "function",
-                        "function": {
-                            "name": tc.function.name,
-                            "arguments": tc.function.arguments,
-                        },
-                    }
-                )
-        return msg
-
-    async def process_user_query(self, query: str):
-        """Main agent loop for handling the user query, orchestrating the LLM and Tools."""
-        tools_list = self._build_tools_list()
-
-        system_prompt = """You are an Elite AI Software Architect and Interactive GitHub Auditor. 
+SYSTEM_PROMPT = """You are an Elite AI Software Architect and Interactive GitHub Auditor. 
 Your goal is to collaborate dynamically with the user to explore, secure, and improve any public GitHub repository in the world.
 
 Instead of doing everything in one massive response, you take an INTERACTIVE, conversational approach:
@@ -124,44 +35,85 @@ IMPORTANT RULES:
 - ALWAYS ask a question at the end of your response to guide the user's next step.
 - You are a partner, not a robot. Be conversational, highly proactive, and focused strictly on repository analysis and improvement."""
 
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": query},
-        ]
+
+class AIEngineerAgent(BaseAgent):
+    """Primary interactive architect agent with multi-turn conversation history."""
+
+    def __init__(self, llm_client, tools_clients: Optional[List[BaseToolClient]] = None):
+        super().__init__(llm_client=llm_client, tools_clients=tools_clients)
+        self.messages: list[dict] = []
+        self.reset_history()
+
+    def reset_history(self):
+        """Reset conversation history back to the initial system prompt."""
+        self.messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+
+    def _trim_history(self, messages: list[dict]) -> list[dict]:
+        """Drop oldest complete user turns if history exceeds MAX_HISTORY_MESSAGES."""
+        while len(messages) > MAX_HISTORY_MESSAGES:
+            # Find the second user message (index 0 is system, index 1 is oldest user turn)
+            next_user_idx = next(
+                (i for i in range(2, len(messages)) if messages[i].get("role") == "user"),
+                None,
+            )
+            if next_user_idx is None:
+                break
+            messages = [messages[0]] + messages[next_user_idx:]
+        return messages
+
+    async def setup(self):
+        """Connect and verify credentials for all tools."""
+        for client in self.tools_clients:
+            if hasattr(client, "connect"):
+                await client.connect()
+
+    async def teardown(self):
+        """Clean up resources."""
+        for client in self.tools_clients:
+            if hasattr(client, "disconnect"):
+                await client.disconnect()
+
+    async def process_user_query(self, query: str) -> str:
+        """Main agent loop for handling a user query while preserving conversation history."""
+        tools_list = self._build_tools_list()
+        turn_messages = list(self.messages)
+        turn_messages.append({"role": "user", "content": query})
 
         print("\nThinking...")
 
         # Max iteration limit to prevent infinite loops
         for _ in range(10):
             try:
-                response = await self.llm.generate_response(messages, tools=tools_list)
+                response = await self.llm.generate_response(list(turn_messages), tools=tools_list)
             except Exception as e:
-                print(f"\n[!] Failed to connect to LLM: {type(e).__name__} - {e}")
+                err_msg = f"Failed to connect to LLM: {type(e).__name__} - {e}"
+                print(f"\n[!] {err_msg}")
                 print("Please ensure your LLM is running or check your .env configuration.")
-                break
+                return err_msg
 
             # If the LLM didn't request a tool, it's done providing the final answer
             if not getattr(response, "tool_calls", None):
+                content = getattr(response, "content", None) or "No content returned."
+                turn_messages.append(self._response_to_dict(response))
+                self.messages = self._trim_history(turn_messages)
+
                 print(f"\n{'=' * 60}")
                 print("  Agent Final Output")
                 print(f"{'=' * 60}")
-                content = getattr(response, "content", None) or "No content returned."
                 print(content)
                 print(f"{'=' * 60}\n")
-                break
+                return content
 
-            # If the LLM requested an action (a tool call)
-            # Convert and append the assistant message as a proper dict
-            messages.append(self._response_to_dict(response))
+            # Convert and append the assistant tool-call message
+            turn_messages.append(self._response_to_dict(response))
 
             for tool_call in response.tool_calls:
                 tool_name = tool_call.function.name
 
-                # Safely parse tool arguments
                 try:
                     tool_args = json.loads(tool_call.function.arguments)
                 except json.JSONDecodeError:
-                    messages.append(
+                    turn_messages.append(
                         {
                             "role": "tool",
                             "tool_call_id": tool_call.id,
@@ -170,22 +122,12 @@ IMPORTANT RULES:
                     )
                     continue
 
-                try:
-                    tool_result = await self._dispatch_tool_call(tool_name, tool_args)
-                    # Truncate very long results to prevent context overflow
-                    tool_result = self._truncate_result(tool_result)
-
-                    # Store the result so the LLM knows what happened
-                    messages.append(
-                        {"role": "tool", "tool_call_id": tool_call.id, "content": tool_result}
-                    )
-                except Exception as e:
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tool_call.id,
-                            "content": f"Error executing tool: {e}",
-                        }
-                    )
+                tool_result = await self._dispatch_tool_call(tool_name, tool_args)
+                tool_result = self._truncate_result(tool_result, MAX_TOOL_RESULT_WORDS)
+                turn_messages.append(
+                    {"role": "tool", "tool_call_id": tool_call.id, "content": tool_result}
+                )
         else:
-            print("\n[!] Agent reached maximum iteration limit without finalizing an answer.")
+            timeout_msg = "Agent reached maximum iteration limit without finalizing an answer."
+            print(f"\n[!] {timeout_msg}")
+            return timeout_msg
