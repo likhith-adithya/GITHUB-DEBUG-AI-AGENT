@@ -1,8 +1,16 @@
 import asyncio
+import contextlib
 import os
 from typing import Any, Dict, List
 
 from .base import BaseToolClient, ToolDefinition
+
+# Minimal environment variables forwarded to sandboxed subprocesses so host secrets
+# (e.g., GITHUB_PERSONAL_ACCESS_TOKEN, API_KEY, GEMINI_API_KEY) are never exposed.
+SAFE_ENV_KEYS = ("PATH", "HOME", "LANG", "LC_ALL", "TERM", "TMPDIR", "USER")
+
+DEFAULT_COMMAND_TIMEOUT = 60.0
+MAX_OUTPUT_CHARS = 32000
 
 
 class SandboxToolClient(BaseToolClient):
@@ -11,15 +19,32 @@ class SandboxToolClient(BaseToolClient):
     to a sandbox directory.
     """
 
-    def __init__(self, sandbox_dir: str):
-        self.sandbox_dir = os.path.abspath(sandbox_dir)
+    def __init__(self, sandbox_dir: str, command_timeout: float = DEFAULT_COMMAND_TIMEOUT):
+        self.sandbox_dir = os.path.realpath(os.path.abspath(sandbox_dir))
+        self.command_timeout = command_timeout
 
     def _resolve_path(self, path: str) -> str:
-        """Resolve a path and ensure it does not escape the sandbox directory."""
-        resolved = os.path.abspath(os.path.join(self.sandbox_dir, path))
-        if not resolved.startswith(self.sandbox_dir):
+        """Resolve a path (following symlinks) and ensure it stays inside the sandbox."""
+        resolved = os.path.realpath(os.path.join(self.sandbox_dir, path))
+        if os.path.commonpath([self.sandbox_dir, resolved]) != self.sandbox_dir:
             raise PermissionError(f"Access denied: {path} is outside the sandbox.")
         return resolved
+
+    def _build_safe_env(self) -> Dict[str, str]:
+        """Return a sanitized environment dictionary without host secrets."""
+        env = {k: os.environ[k] for k in SAFE_ENV_KEYS if k in os.environ}
+        env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+        return env
+
+    def _truncate_output(self, text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
+        if len(text) <= limit:
+            return text
+        half = limit // 2
+        return (
+            text[:half]
+            + f"\n\n... [TRUNCATED {len(text) - limit} chars] ...\n\n"
+            + text[-half:]
+        )
 
     def get_available_tools(self) -> List[ToolDefinition]:
         return [
@@ -90,8 +115,8 @@ class SandboxToolClient(BaseToolClient):
             path = self._resolve_path(arguments["path"])
             if not os.path.isfile(path):
                 return f"Error: File not found at {arguments['path']}"
-            with open(path, "r", encoding="utf-8") as f:
-                return f.read()
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                return self._truncate_output(f.read())
 
         elif tool_name == "write_sandbox_file":
             path = self._resolve_path(arguments["path"])
@@ -120,15 +145,23 @@ class SandboxToolClient(BaseToolClient):
                 proc = await asyncio.create_subprocess_shell(
                     command,
                     cwd=self.sandbox_dir,
+                    env=self._build_safe_env(),
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
-                stdout, stderr = await proc.communicate()
-                return (
-                    f"Exit code: {proc.returncode}\n"
-                    f"STDOUT:\n{stdout.decode('utf-8', errors='replace')}\n"
-                    f"STDERR:\n{stderr.decode('utf-8', errors='replace')}"
-                )
+                try:
+                    stdout, stderr = await asyncio.wait_for(
+                        proc.communicate(), timeout=self.command_timeout
+                    )
+                except asyncio.TimeoutError:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+                    await proc.wait()
+                    return f"Error: Command timed out after {self.command_timeout:.0f}s."
+
+                out_str = self._truncate_output(stdout.decode("utf-8", errors="replace"))
+                err_str = self._truncate_output(stderr.decode("utf-8", errors="replace"))
+                return f"Exit code: {proc.returncode}\nSTDOUT:\n{out_str}\nSTDERR:\n{err_str}"
             except Exception as e:
                 return f"Error running command: {str(e)}"
 
